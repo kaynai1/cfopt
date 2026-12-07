@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -180,10 +180,29 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  # ------------------------------------------------------------ 飞牛 fpk
+  fpk:
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下载 fnpack
+        run: |
+          curl -fsSL -o /usr/local/bin/fnpack https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64
+          chmod +x /usr/local/bin/fnpack
+      - name: 打包
+        run: bash build-fpk.sh
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfopt-fpk
+          path: fpk/cfopt.fpk
+          retention-days: 30
+
   # ------------------------------------------------------------ 发布
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, freeze]
+    needs: [build, freeze, fpk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -195,8 +214,10 @@ jobs:
         run: |
           mkdir -p release
           cp artifacts/dist/* release/ || true
+          cp artifacts/cfopt-fpk/cfopt.fpk release/ || true
           for d in artifacts/cfopt-*; do
             [ -d "$d" ] || continue
+            [ "$(basename "$d")" = cfopt-fpk ] && continue
             name=$(basename "$d")
             cd "$d"
             # Windows 产物是 .exe，其余打 tar.gz
