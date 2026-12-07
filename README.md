@@ -111,6 +111,7 @@ docker compose up -d --build
 | `TOP_N` | 下发节点数 | `2` |
 | `HTTP_PORT` | 面板端口 | `8080` |
 | `DATA_DIR` | 数据目录 | `/data` |
+| `SOURCES` | 社区优选源：`all` / `off` / 逗号分隔（`v2too,findping,777791,877774,090227,sinfan`）。源里的 IP 只作候选，仍需通过本机探测和机房筛选 | `all` |
 
 常用机房：`HKG` 香港、`NRT` 东京、`SIN` 新加坡、`LAX` 洛杉矶、`SJC` 圣何塞。
 

@@ -906,3 +906,33 @@ class TestNetsCacheInvalidation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- 社区优选源
+def test_parse_sources():
+    from cfopt.sources import ALL_SOURCES, parse_sources
+    assert parse_sources("all") == ALL_SOURCES
+    assert parse_sources("") == ALL_SOURCES
+    assert parse_sources("off") == []
+    assert parse_sources("v2too, findping ,bogus") == ["v2too", "findping"]
+
+
+def test_fetch_candidates_filters_and_dedupes(monkeypatch):
+    from cfopt import sources
+    monkeypatch.setattr(sources, "_fetch_api", lambda n, t: [
+        ("104.17.149.88", n, "cm"), ("8.8.8.8", n, "ct")])
+    monkeypatch.setattr(sources, "_fetch_cname", lambda n, t: [
+        ("104.17.149.88", n, "ct"), ("172.64.229.66", n, "ct")])
+    ips, meta = sources.fetch_candidates(["v2too", "findping"])
+    assert ips == ["104.17.149.88", "172.64.229.66"]   # 非 CF IP 被丢弃
+    assert meta["104.17.149.88"] == ["v2too:cm", "findping:ct"]
+
+
+def test_fetch_candidates_survives_source_errors(monkeypatch):
+    from cfopt import sources
+
+    def boom(n, t):
+        raise RuntimeError("down")
+    monkeypatch.setattr(sources, "_fetch_api", boom)
+    monkeypatch.setattr(sources, "_fetch_cname", boom)
+    assert sources.fetch_candidates(["v2too", "777791"]) == ([], {})

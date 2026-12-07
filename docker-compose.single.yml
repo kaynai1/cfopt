@@ -40,6 +40,8 @@ services:
       # ===== 扫描参数（每个域名可在面板里单独调整） =====
       WORKERS: "120"      # 并发，别超 150
       TIMEOUT: "4"
+      # 社区优选源（all / off / v2too,findping,...），只作候选，仍会本机复测
+      SOURCES: "all"
 
       # ===== 管理界面 =====
       HTTP_PORT: "8080"

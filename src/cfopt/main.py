@@ -18,6 +18,7 @@ import time
 from . import __version__, web
 from .dnssrv import DnsServer
 from .scanner import Scanner
+from .sources import parse_sources
 from .store import DomainStore
 
 LOG_PREFIX = "[cfopt]"
@@ -58,6 +59,8 @@ class Config:
         # MODE=hosts 时写入的系统 hosts 文件路径（容器内需挂载宿主机文件）
         self.system_hosts = os.environ.get("SYSTEM_HOSTS", "")
         self.hosts_marker = "cfopt-managed"
+        # 社区优选源：all（默认）/ off / 逗号分隔的源名称
+        self.sources = parse_sources(os.environ.get("SOURCES", "all"))
 
     @staticmethod
     def _parse_upstreams(raw):
@@ -191,7 +194,9 @@ def main():
         log(f"还没有任何域名。打开面板添加：http://<本机IP>:{cfg.http_port}/")
 
     # ---------------------------------------------------------- 扫描器
-    scanner = Scanner(store, workers=cfg.workers, timeout=cfg.timeout, log=log)
+    scanner = Scanner(store, workers=cfg.workers, timeout=cfg.timeout, log=log,
+                      sources=cfg.sources)
+    log(f"社区优选源：{', '.join(cfg.sources) or '关闭'}")
 
     # ---------------------------------------------------------- DNS 服务
     dns = None

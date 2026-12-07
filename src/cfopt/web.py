@@ -11,6 +11,7 @@
   POST /api/domains/<id>/scan  立即扫描
   GET  /api/health          健康检查
 """
+import html
 import json
 import os
 import time
@@ -606,19 +607,21 @@ document.getElementById("host").addEventListener("keydown", function (e) {{
                 cls = "pick" if picked else ""
                 colo_cls = "hit" if n["colo"] in d["colos"] else ""
                 tag = '<span class="tag">使用中</span>' if picked else ""
+                src = html.escape(n.get("source", "") or "网段扫描")
                 rows.append(
                     f'<tr class="{cls}">'
                     f'<td>{n["ip"]}</td>'
                     f'<td class="colo {colo_cls}">{n["colo"]}</td>'
                     f'<td>{n["connect_ms"]:.0f} ms</td>'
                     f'<td><div class="bar"><i style="width:{pct:.0f}%"></i></div></td>'
+                    f'<td class="src">{src}</td>'
                     f'<td>{tag}</td>'
                     f'</tr>')
             table = f"""<div class="sect">
   <div class="sect-t">候选节点 <span>按延迟排序，前 {min(len(nodes), 20)} 个
     （共 {len(nodes)} 个命中 {",".join(d["colos"])}）</span></div>
   <table class="nodes">
-    <tr><th>IP</th><th>机房</th><th>握手</th><th>对比</th><th></th></tr>
+    <tr><th>IP</th><th>机房</th><th>握手</th><th>对比</th><th>来源</th><th></th></tr>
     {"".join(rows)}
   </table>
 </div>"""

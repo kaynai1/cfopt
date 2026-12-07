@@ -9,11 +9,15 @@ import time
 import traceback
 
 from .probe import CF_V4, expand_ranges, nets_from_results, scan
+from .sources import fetch_candidates
 
 
 class Scanner:
-    def __init__(self, store, workers=200, timeout=3.0, log=print):
+    def __init__(self, store, workers=200, timeout=3.0, log=print,
+                 sources=None):
         self.store = store
+        # 社区优选源名称列表；空列表 = 不用外部源，只扫网段
+        self.sources = list(sources or [])
         self.workers = workers
         self.timeout = timeout
         self.log = log
@@ -58,6 +62,23 @@ class Scanner:
         cidrs = domain.nets if cache_valid else CF_V4
         fast = cache_valid
         ips = expand_ranges(cidrs, domain.per_net)
+
+        # 社区优选源的 IP 追加为候选，和网段抽样的一起走同一套探测。
+        # 拉取失败只会少一批候选，不影响扫描本身。
+        extra_meta = {}
+        if self.sources:
+            try:
+                extra, extra_meta = fetch_candidates(self.sources, log=self.log)
+            except Exception as e:
+                extra = []
+                self.log(f"[{host}] 优选源拉取失败：{e}")
+            seen = set(ips)
+            added = [ip for ip in extra if ip not in seen]
+            ips = added + ips
+            if extra:
+                self.log(f"[{host}] 优选源提供 {len(extra)} 个 IP，"
+                         f"新增候选 {len(added)} 个")
+
         self.log(f"[{host}] {'快速' if fast else '全量'}扫描，"
                  f"{len(ips)} 个候选 IP")
 
@@ -97,10 +118,14 @@ class Scanner:
         # 完整候选明细：命中机房的全部，按延迟排序。
         # 界面要靠它显示"扫到了哪些节点、各自延迟多少"，
         # 而不是只看到最终选中的两三个。
-        nodes = [{"ip": r["ip"], "colo": r["colo"],
-                  "connect_ms": round(r["connect_ms"], 1),
-                  "ttfb_ms": round(r["ttfb_ms"], 1)}
-                 for r in picked]
+        nodes = []
+        for r in picked:
+            n = {"ip": r["ip"], "colo": r["colo"],
+                 "connect_ms": round(r["connect_ms"], 1),
+                 "ttfb_ms": round(r["ttfb_ms"], 1)}
+            if r["ip"] in extra_meta:
+                n["source"] = ",".join(extra_meta[r["ip"]])
+            nodes.append(n)
 
         # 生成/更新网段缓存，并记下它对应的机房。
         # 每轮全量扫描后都刷新，避免缓存长期停留在过期网段上。

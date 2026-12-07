@@ -38,6 +38,8 @@ services:
       INTERVAL: "21600"
       TOP_N: "3"
       TIMEOUT: "4"
+      # 社区优选源（all / off / v2too,findping,...），只作候选，仍会本机复测
+      SOURCES: "all"
 
       # ===== DNS 监听 =====
       # 改成 0.0.0.0:53 才能给其他设备用；127.0.0.1:5353 只有本机可用
