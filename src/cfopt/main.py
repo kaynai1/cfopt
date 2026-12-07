@@ -17,6 +17,7 @@ import time
 
 from . import __version__, web
 from .dnssrv import DnsServer
+from .saas import SaasManager, SaasStore
 from .scanner import Scanner
 from .sources import parse_sources
 from .store import DomainStore
@@ -48,6 +49,8 @@ class Config:
         # 多域名配置与 mosdns 兼容的 hosts 输出
         self.domains_file = os.path.join(self.data_dir, "domains.json")
         self.hosts_file = os.path.join(self.data_dir, "hosts.txt")
+        # 公网优选（一键）的配置与进度（含 API Token，文件权限 600）
+        self.saas_file = os.path.join(self.data_dir, "saas.json")
         # 跳过启动自动扫描，只用于 CI 冒烟测试，避免给 CF 发无谓请求
         self.skip_scan = os.environ.get("SKIP_SCAN", "").lower() in ("1", "true", "yes")
         # DNS 绑定失败时是否直接退出。默认 True：宁可起不来，
@@ -198,6 +201,10 @@ def main():
                       sources=cfg.sources)
     log(f"社区优选源：{', '.join(cfg.sources) or '关闭'}")
 
+    # ---------------------------------------------------------- 公网优选
+    saas = SaasManager(SaasStore(cfg.saas_file, log=log),
+                       domain_store=store, log=log)
+
     # ---------------------------------------------------------- DNS 服务
     dns = None
     if cfg.mode == "dns":
@@ -242,6 +249,11 @@ def main():
                     changed = True
             if changed:
                 write_hosts_all(cfg, store.list())
+                # 公网优选的「本机测速」模式：按最新扫描结果差异更新 A 记录
+                try:
+                    saas.refresh_local()
+                except Exception as e:
+                    log(f"公网优选刷新失败：{e}")
 
     if not cfg.skip_scan:
         threading.Thread(target=scan_loop, daemon=True).start()
@@ -250,7 +262,7 @@ def main():
         write_hosts_all(cfg, store.list())
 
     # ---------------------------------------------------------- Web 服务
-    httpd = web.serve(cfg, store, scanner)
+    httpd = web.serve(cfg, store, scanner, saas=saas)
     log(f"管理界面 http://0.0.0.0:{cfg.http_port}/")
 
     try:

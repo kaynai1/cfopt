@@ -46,6 +46,21 @@ CNAME_SOURCES = {
     "sinfan": {"*": "saas.sin.fan"},
 }
 
+# 「公网优选（一键）」可选的 CNAME 目标：维护者自己做了分线/三网解析的优选域名。
+# 中间层 cfopt-cdn 会灰云 CNAME 到这里。第三方停维护就会失效，所以只作可选项。
+SAAS_TARGETS = [
+    ("cf.090227.xyz", "cf.090227.xyz（三网自适应）"),
+    ("cf.877774.xyz", "cf.877774.xyz（三网自适应）"),
+    ("cf.777791.xyz", "cf.777791.xyz（三网自适应）"),
+    ("saas.sin.fan", "saas.sin.fan（三网自适应）"),
+    ("ct.877774.xyz", "ct.877774.xyz（电信）"),
+    ("cu.877774.xyz", "cu.877774.xyz（联通）"),
+    ("cmcc.877774.xyz", "cmcc.877774.xyz（移动）"),
+    ("cn-ct-v4.cf.findping.net", "cn-ct-v4.cf.findping.net（电信）"),
+    ("cn-cu-v4.cf.findping.net", "cn-cu-v4.cf.findping.net（联通）"),
+    ("cn-cm-v4.cf.findping.net", "cn-cm-v4.cf.findping.net（移动）"),
+]
+
 # 直接返回 IP 列表的 API
 API_SOURCES = {
     "v2too": "https://ip.v2too.top/api/nodes",

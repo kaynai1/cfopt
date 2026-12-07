@@ -97,6 +97,75 @@ docker compose up -d --build
 - **候选节点表**：全部命中节点按延迟排序，带对比条和「使用中」标记
 - **机房分布**：HKG 316 / LAX 1465 等，命中机房高亮
 
+## 公网优选（一键）
+
+上面的 hosts / DNS 模式只能加速**你自己局域网**里的设备。如果你的 NAS 通过 Cloudflare Tunnel 对外，
+国内访客（包括客户）经常被调度到 LAX / SJC，打开很慢。「公网优选」让**任何访客**访问穿透域名时都走优选 IP。
+
+在面板首页点「公网优选（一键）→」，只需要填两样东西：
+
+1. **Cloudflare API Token**（只保存在本机 `DATA_DIR/saas.json`，文件权限 600，页面只显示掩码，不写日志）
+2. **穿透域名**，例如 `nas.ai7.kdns.fr`（必须是子域名）
+
+可选：本地服务地址（不填则从隧道 ingress 自动查找；账户下有多个隧道时会让你下拉选择）、
+优选目标（「社区优选域名」或「本机测速结果」）。然后点「保存并一键配置」。
+
+### 原理
+
+```
+访客 ──DNS──▶ nas.example.com        灰云 CNAME（第一跳留在本 zone）
+                └▶ cfopt-cdn.example.com   灰云 CNAME → 社区优选域名
+                                           或 灰云 A 记录 → 本机测出的最优 IP
+访客 ──HTTPS(SNI=nas.example.com)──▶ 优选 IP（如 HKG 机房的 CF 边缘）
+                └▶ CF 按「自定义主机名」匹配 → 回退源 cfopt-origin.example.com（橙云）
+                      └▶ <tunnel_id>.cfargotunnel.com ──隧道──▶ NAS 本地服务
+```
+
+为什么要多一层 `cfopt-cdn`：如果穿透域名直接 CNAME 到外部优选域名，CF 会把它判为「已迁出」（moved），
+访问直接 403。第一跳必须留在 SaaS zone 内。
+
+### 自动完成的步骤（每步可单独重试，重复执行不会重复创建）
+
+| # | 步骤 | 说明 |
+|---|---|---|
+| 1 | 校验 | 验证 Token；按穿透域名逐级向上匹配 zone；探测三项权限，缺哪个一次列全；定位隧道与本地服务 |
+| 2 | 回退源 | 建 `cfopt-origin.<zone>`（橙云 CNAME → 隧道），设置 fallback origin 并等待 active |
+| 3 | 隧道 ingress | 在 catch-all **之前**插入穿透域名和回退源两条规则；已存在的不重复；**绝不删除你原有的规则** |
+| 4 | 自定义主机名 | 创建（TXT / DV 证书），把所有权验证和证书验证 TXT 自动写进 DNS，等待主机名和证书都 active |
+| 5 | 中间层 | 建 `cfopt-cdn.<zone>` 灰云记录：社区目标为 CNAME；本机测速为 3–5 条 A 记录，并随周期扫描**只增删差异** |
+| 6 | 切换穿透域名 | 先把原记录（如橙云 CNAME → cfargotunnel）备份到本地，再改为灰云 CNAME → `cfopt-cdn` |
+| 7 | 验证 | 用 DoH 解析穿透域名并读取 CF-RAY，显示访客实际落地机房（如 HKG） |
+
+证书在第 4 步 active 之前，第 6 步不会执行，所以配置过程中现有访问不受影响。
+TXT 验证慢时第 4 步会显示「等待中」，稍后点「继续」即可接着跑。
+
+**一键还原**：按备份恢复穿透域名的原 DNS 记录，删除 cfopt 创建的记录（回退源 / 中间层 / 验证 TXT）、
+自定义主机名和 ingress 规则，并把 fallback origin 恢复原样。你原有的规则和记录都保留。
+
+### Token 权限
+
+在 CF 面板 → 我的个人资料 → API 令牌 → 创建自定义令牌：
+
+| 类型 | 权限 | 级别 |
+|---|---|---|
+| 区域 | DNS | 编辑 |
+| 区域 | SSL 和证书 | 编辑（自定义主机名需要） |
+| 账户 | Cloudflare Tunnel | 编辑 |
+
+区域资源选穿透域名所在的 zone。另外该 zone 需先启用 Cloudflare for SaaS
+（SSL/TLS → 自定义主机名；Free 计划需绑定付款方式，前 100 个主机名免费）。
+隧道必须是**远程管理**（面板创建）的隧道，本地 `config.yml` 管理的隧道无法远程修改 ingress。
+
+### 限制与风险
+
+- **只优化访客 → CF 边缘这一段**。CF 边缘 → 隧道 → NAS 这段不受影响。
+- **NAS 上行带宽是天花板**：访客下载速度不会超过你家宽带的上行，上传速度不会超过下行。
+- **Free 计划单个请求上传上限 100MB**（CF 的请求体限制），大文件上传请用分片或局域网。
+- **第三方优选域名可能停维护**：社区优选域名由个人维护，停了就会失效；可改用「本机测速结果」，或随时一键还原。
+- **服务条款风险**：用自定义主机名 + 非官方 IP 调度属于非常规用法，可能被 Cloudflare 认定违反服务条款
+  （尤其是大流量的非网页内容），存在被限制的风险，请自行评估。
+- 本机测速模式下，cfopt 会把穿透域名加入首页的扫描列表，hosts 模式下本机也会写入该域名的优选 IP。
+
 ## 配置
 
 | 变量 | 说明 | 默认 |
@@ -134,6 +203,15 @@ curl -X DELETE http://localhost:8080/api/domains/<id>
 
 # 健康检查（compose healthcheck 用）
 curl -s http://localhost:8080/health
+
+# 公网优选：查看配置与进度（Token 只返回掩码）
+curl -s http://localhost:8080/api/saas | jq
+# 公网优选：保存配置 / 执行（可带 from_step 从某步重入）/ 一键还原
+# 写接口必须带 Content-Type: application/json；浏览器带 Origin 时须与 Host 一致
+curl -X POST http://localhost:8080/api/saas/config -H "Content-Type: application/json" \
+  -d '{"token":"<CF_API_TOKEN>","hostname":"nas.example.com","target_mode":"community","community_target":"cf.090227.xyz"}'
+curl -X POST http://localhost:8080/api/saas/run -H "Content-Type: application/json" -d '{}'
+curl -X POST http://localhost:8080/api/saas/restore -H "Content-Type: application/json" -d '{}'
 ```
 
 ## 命令行
@@ -176,7 +254,7 @@ cfopt serve                                   # 启动服务
 
 ## 已知限制
 
-**只影响本机**。写的是 `/etc/hosts`，其他设备访问同一域名时，走的仍是 Cloudflare 的 Anycast 调度，不会因为这台机器改了 hosts 而变快。
+**只影响本机**（hosts / DNS 模式）。写的是 `/etc/hosts`，其他设备访问同一域名时，走的仍是 Cloudflare 的 Anycast 调度，不会因为这台机器改了 hosts 而变快。需要让所有访客都变快，请用上面的「公网优选（一键）」。
 
 **优化不了回源段**。访问者 → CF 边缘这段能优化；CF 边缘 → argotunnel → 你的 NAS 这段由 cloudflared 决定，跟解析哪个 IP 无关。实测这段有约 500ms 固定开销。
 
@@ -190,8 +268,8 @@ cfopt serve                                   # 启动服务
 git clone https://github.com/kaynai1/cfopt.git
 cd cfopt
 
-# 跑测试（72 项，不依赖外网）
-PYTHONPATH=src python -m unittest discover -s tests -v
+# 跑测试（113 项，不依赖外网；有代理时先 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy）
+PYTHONPATH=src python -m pytest -q
 
 # 本地起服务
 TARGET_HOST=ai2.kdns.fr DNS_LISTEN=127.0.0.1:5353 \

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cfopt"
-version = "2.1.0"
+version = "2.2.0"
 description = "Cloudflare 边缘 IP 优选：按落地机房筛选并下发 DNS"
 readme = "README.md"
 requires-python = ">=3.8"

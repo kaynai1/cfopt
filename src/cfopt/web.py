@@ -10,6 +10,16 @@
   PATCH /api/domains/<id>   修改配置
   POST /api/domains/<id>/scan  立即扫描
   GET  /api/health          健康检查
+
+公网优选（一键）：
+  GET  /saas                公网优选页面
+  GET  /api/saas            配置（Token 只给掩码）+ 每步进度
+  POST /api/saas/config     保存配置
+  POST /api/saas/run        后台执行（可带 from_step 从某步重入）
+  POST /api/saas/restore    一键还原
+
+所有写操作都校验 Origin（存在时必须与 Host 一致），公网优选接口
+额外要求 Content-Type: application/json，防止跨站表单伪造请求。
 """
 import html
 import json
@@ -19,6 +29,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from . import __version__
+from .saas import STEPS, SaasError
+from .sources import SAAS_TARGETS
 
 TEMPLATE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,6 +59,7 @@ class Handler(BaseHTTPRequestHandler):
     store = None
     scanner = None
     cfg = None
+    saas = None          # SaasManager；为 None 时公网优选功能不可用
     server_version = "cfopt/" + __version__
 
     def log_message(self, fmt, *args):
@@ -68,6 +81,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"domains": [d.snapshot() for d in self.store.list()]})
             elif path.startswith("/api/domains/"):
                 self._api_get_domain(path)
+            elif path == "/saas":
+                self._page_saas()
+            elif path == "/api/saas":
+                self._api_saas_get()
             else:
                 self._error_page(404, "页面不存在")
         except ApiError as e:
@@ -78,8 +95,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            self._check_origin()
             if path == "/api/domains":
                 self._api_add_domain()
+            elif path.startswith("/api/saas/"):
+                self._check_json_ct()
+                self._api_saas_post(path)
             elif path.endswith("/scan") and path.startswith("/api/domains/"):
                 self._api_scan(path)
             else:
@@ -92,6 +113,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         path = urlparse(self.path).path
         try:
+            self._check_origin()
             if path.startswith("/api/domains/"):
                 self._api_patch_domain(path)
             else:
@@ -104,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         path = urlparse(self.path).path
         try:
+            self._check_origin()
             if path.startswith("/api/domains/"):
                 self._api_delete_domain(path)
             else:
@@ -112,6 +135,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": e.message}, e.status)
         except Exception as e:
             self._json({"error": f"服务端异常: {e}"}, 500)
+
+    # ------------------------------------------------------------ 安全校验
+    def _check_origin(self):
+        """浏览器发起的跨站请求会带 Origin；存在时必须与本服务的 Host 一致。
+
+        不带 Origin 的请求（curl、脚本）放行，保持 REST API 可用。
+        """
+        origin = self.headers.get("Origin")
+        if not origin:
+            return
+        if origin == "null":
+            raise ApiError("拒绝跨站请求", 403)
+        o = urlparse(origin).netloc.lower()
+        hosts = {(self.headers.get("Host") or "").lower(),
+                 (self.headers.get("X-Forwarded-Host") or "").lower()}
+        if o not in hosts:
+            raise ApiError("拒绝跨站请求（Origin 与 Host 不一致）", 403)
+
+    def _check_json_ct(self):
+        ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ct != "application/json":
+            raise ApiError("Content-Type 必须是 application/json", 415)
 
     # ------------------------------------------------------------ API
     def _read_json(self):
@@ -236,6 +281,82 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.scanner.trigger(d)
         self._json({"ok": True, "msg": "已触发扫描"})
+
+    # ------------------------------------------------------------ 公网优选 API
+    def _need_saas(self):
+        if self.saas is None:
+            raise ApiError("公网优选功能未启用", 503)
+        return self.saas
+
+    def _api_saas_get(self):
+        m = self._need_saas()
+        data = m.ss.public()
+        data["busy"] = m.busy
+        data["steps_def"] = [{"name": n, "title": t} for n, t in STEPS]
+        self._json(data)
+
+    def _api_saas_post(self, path):
+        m = self._need_saas()
+        body = self._read_json()
+        if path == "/api/saas/config":
+            fields = {}
+            for k in ("token", "hostname", "local_service", "tunnel_id",
+                      "target_mode", "community_target", "origin_label",
+                      "cdn_label"):
+                if k in body and body[k] is not None:
+                    v = body[k]
+                    if not isinstance(v, str):
+                        raise ApiError(f"{k} 必须是字符串")
+                    fields[k] = v.strip()
+            for lbl in ("origin_label", "cdn_label"):
+                v = fields.get(lbl)
+                if v is not None and (not v or not all(
+                        ch.isalnum() or ch == "-" for ch in v)):
+                    raise ApiError("记录名称只能包含字母、数字和 -")
+            if "target_mode" in fields and fields["target_mode"] not in (
+                    "community", "local"):
+                raise ApiError("优选目标不合法")
+            if "community_target" in fields and fields["community_target"]:
+                from .store import _valid_host
+                if not _valid_host(fields["community_target"].lower()):
+                    raise ApiError("社区优选域名格式不合法")
+            if "local_service" in fields and fields["local_service"] and \
+                    not fields["local_service"].startswith(("http://", "https://")):
+                raise ApiError("本地服务地址需以 http:// 或 https:// 开头")
+            if "hostname" in fields:
+                from .store import _valid_host
+                h = fields["hostname"].lower().rstrip(".")
+                if not _valid_host(h) or "*" in h:
+                    raise ApiError(f"穿透域名格式不合法：{h}")
+            if "local_top" in body:
+                try:
+                    n = int(body["local_top"])
+                except (TypeError, ValueError):
+                    raise ApiError("local_top 必须是数字")
+                if not 1 <= n <= 5:
+                    raise ApiError("A 记录数量应在 1-5 之间")
+                fields["local_top"] = n
+            try:
+                m.ss.update_config(**fields)
+            except SaasError as e:
+                raise ApiError(e.message, 409)
+            self._json({"ok": True})
+        elif path == "/api/saas/run":
+            if m.busy:
+                self._json({"ok": True, "msg": "已在执行中"})
+                return
+            step = body.get("from_step")
+            if step is not None and step not in [n for n, _ in STEPS]:
+                raise ApiError("步骤名不合法")
+            m.start_background("run", from_step=step)
+            self._json({"ok": True, "msg": "已开始执行"})
+        elif path == "/api/saas/restore":
+            if m.busy:
+                raise ApiError("有任务正在执行，请稍后再还原", 409)
+            m.start_background("restore")
+            self._json({"ok": True, "msg": "已开始还原"})
+        else:
+            raise ApiError("未知接口", 404)
 
     # ------------------------------------------------------------ 响应
     def _json(self, obj, status=200):
@@ -412,7 +533,8 @@ transition:width .4s ease}}
 <div class="top">
   <div>
     <h1>Cloudflare 优选管理</h1>
-    <p class="sub">添加域名后自动优选并下发最优节点</p>
+    <p class="sub">添加域名后自动优选并下发最优节点 ·
+      <a href="/saas">公网优选（一键）→</a></p>
   </div>
   <div class="summary">
     <span class="pill">域名 <b>{total}</b></span>
@@ -637,7 +759,8 @@ document.getElementById("host").addEventListener("keydown", function (e) {{
         chips = "".join(chip_parts)
         dist_html = f'<div class="chips">{chips}</div>' if chips else ""
 
-        err = f'<div class="err">{d["last_error"]}</div>' if d["last_error"] else ""
+        err = (f'<div class="err">{html.escape(d["last_error"])}</div>'
+               if d["last_error"] else "")
         off = "" if d["enabled"] else " off"
         sc = " scanning" if scanning else ""
         toggle_label = "停用" if d["enabled"] else "启用"
@@ -667,6 +790,265 @@ document.getElementById("host").addEventListener("keydown", function (e) {{
   {err}
 </div>"""
 
+    # ------------------------------------------------------------ 公网优选页面
+    def _page_saas(self):
+        esc = html.escape
+        if self.saas is None:
+            self._error_page(503, "公网优选功能未启用")
+            return
+        data = self.saas.ss.public()
+        cfg, st = data["config"], data["state"]
+        busy = self.saas.busy or st.get("running")
+        steps = st.get("steps") or {}
+
+        badge_map = {
+            "ok": ("ok", "完成"), "fail": ("bad", "失败"),
+            "wait": ("warn", "等待中"), "need_input": ("warn", "需要选择"),
+            "running": ("run", "执行中"),
+        }
+        need = None
+        rows = []
+        for i, (name, title) in enumerate(STEPS, 1):
+            info = steps.get(name) or {}
+            cls, label = badge_map.get(info.get("status"), ("", "未开始"))
+            if info.get("need_input"):
+                need = info["need_input"]
+            msg = info.get("msg") or ""
+            msg_html = (f'<div class="smsg">{esc(msg)}</div>' if msg else "")
+            retry = (f'<button class="ghost sm" onclick="runFrom(\'{esc(name)}\')">'
+                     f'从这步重试</button>'
+                     if info.get("status") in ("fail", "wait", "need_input",
+                                               "ok") and not busy else "")
+            rows.append(
+                f'<li class="step"><div class="shead"><span class="sn">{i}</span>'
+                f'<b>{esc(title)}</b> <span class="badge {cls}">'
+                f'<i class="dot"></i>{esc(label)}</span>'
+                f'<span class="sp"></span>{retry}</div>{msg_html}</li>')
+
+        # 需要用户在下拉框里选（隧道 / 本地服务）
+        need_html = ""
+        if need and need.get("options"):
+            field = need.get("field", "")
+            field_label = {"tunnel_id": "选择隧道",
+                           "local_service": "选择本地服务"}.get(field, field)
+            opts = "".join(
+                f'<option value="{esc(o["value"])}">{esc(o["label"])}</option>'
+                for o in need["options"])
+            need_html = f"""<div class="addbox need">
+  <h3>{esc(field_label)}</h3>
+  <div class="row">
+    <select id="needsel" data-field="{esc(field)}">{opts}</select>
+    <button onclick="chooseNeed()">确定并继续</button>
+  </div>
+</div>"""
+
+        targets = SAAS_TARGETS
+        cur_t = cfg.get("community_target") or targets[0][0]
+        if cur_t not in [t for t, _ in targets]:
+            targets = targets + [(cur_t, cur_t)]
+        t_opts = "".join(
+            f'<option value="{esc(v)}"{" selected" if v == cur_t else ""}>'
+            f'{esc(lbl)}</option>' for v, lbl in targets)
+        mode = cfg.get("target_mode", "community")
+        top = int(cfg.get("local_top") or 3)
+        top_opts = "".join(
+            f'<option value="{n}"{" selected" if n == top else ""}>{n} 个</option>'
+            for n in (3, 4, 5, 2, 1))
+
+        chk = st.get("check") or {}
+        if chk.get("colo"):
+            check_html = (f'<div class="colo-big">{esc(str(chk["colo"]))}</div>'
+                          f'<div class="hint">访客落地机房 · 解析到 '
+                          f'{esc(", ".join(chk.get("ips") or []))}</div>')
+        else:
+            check_html = '<div class="hint">完成配置后在这里显示访客实际落地的机房</div>'
+
+        restore = st.get("restore") or {}
+        restore_html = ""
+        if restore:
+            rcls = "ok" if restore.get("status") == "ok" else "bad"
+            restore_html = f'<div class="note {rcls}">{esc(restore.get("msg", ""))}</div>'
+        err_html = (f'<div class="note bad">{esc(st["error"])}</div>'
+                    if st.get("error") else "")
+        zone_html = ""
+        if st.get("zone_name"):
+            zone_html = (f'<div class="meta">zone <code>{esc(st["zone_name"])}</code>'
+                         f' · 计划 {esc(st.get("zone_plan") or "未知")}'
+                         f' · 隧道 <code>{esc((st.get("tunnel_id") or "")[:8])}</code>'
+                         f' · 本地服务 <code>{esc(st.get("local_service") or "")}</code></div>')
+
+        token_ph = (f"已保存：{cfg['token_masked']}（留空则不修改）"
+                    if cfg.get("has_token") else "粘贴 Cloudflare API Token")
+
+        page = f"""<!doctype html><html lang=zh><head><meta charset=utf-8>
+<title>公网优选（一键） · cfopt</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{{box-sizing:border-box}}
+body{{font:14px/1.65 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",
+sans-serif;max-width:960px;margin:0 auto;padding:26px 20px 80px;color:#1a1a1a;
+background:#f6f7f9}}
+h1{{font-size:21px;font-weight:660;margin:0 0 3px}}
+.sub{{color:#6b7480;font-size:13px;margin:0 0 22px}}
+a{{color:#0a58ca}}
+.addbox{{background:#fff;border:1px solid #e2e5e9;border-radius:11px;
+padding:18px 20px;margin-bottom:20px}}
+.addbox.need{{border-color:#f2ddb8;background:#fffaf1}}
+.addbox h3{{font-size:13.5px;margin:0 0 13px;font-weight:620;color:#374151}}
+.row{{display:flex;gap:9px;flex-wrap:wrap;align-items:flex-end}}
+.field{{display:flex;flex-direction:column;gap:5px;flex:1;min-width:220px}}
+.field label{{font-size:11.5px;color:#6b7480}}
+input,select{{font:13.5px inherit;padding:8px 11px;border:1px solid #d3d8de;
+border-radius:7px;background:#fff;color:#111;outline:none}}
+input:focus,select:focus{{border-color:#0a58ca;box-shadow:0 0 0 3px rgba(10,88,202,.1)}}
+button{{font:13.5px inherit;padding:9px 18px;border:none;border-radius:7px;
+background:#0a58ca;color:#fff;cursor:pointer;font-weight:550}}
+button:disabled{{background:#b9c0c8;cursor:not-allowed}}
+button.ghost{{background:#eceef1;color:#374151}}
+button.danger{{background:#fbe9e9;color:#b42318}}
+button.sm{{padding:5px 11px;font-size:12.5px}}
+.acts{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}
+#msg{{display:none;padding:10px 14px;border-radius:7px;margin-bottom:14px;font-size:13px}}
+#msg.ok{{display:block;background:#e6f4e6;color:#1a7f37}}
+#msg.bad{{display:block;background:#fbe9e9;color:#b42318}}
+.note{{white-space:pre-wrap;padding:10px 14px;border-radius:7px;margin:10px 0;font-size:13px}}
+.note.ok{{background:#e6f4e6;color:#1a7f37}}
+.note.bad{{background:#fbe9e9;color:#b42318}}
+ol.steps{{list-style:none;padding:0;margin:0}}
+.step{{background:#fff;border:1px solid #e2e5e9;border-radius:9px;padding:11px 14px;
+margin-bottom:8px}}
+.shead{{display:flex;align-items:center;gap:9px;flex-wrap:wrap}}
+.sn{{width:22px;height:22px;border-radius:50%;background:#eceef1;color:#4b5563;
+display:inline-flex;align-items:center;justify-content:center;font-size:12px}}
+.sp{{flex:1}}
+.smsg{{white-space:pre-wrap;font-size:12.5px;color:#4b5563;margin:6px 0 0 31px}}
+.badge{{font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:20px;
+display:inline-flex;align-items:center;gap:5px;background:#eceef1;color:#6b7480}}
+.badge.ok{{background:#eaf7ec;color:#1a7f37}}
+.badge.warn{{background:#fff6e8;color:#a15c07}}
+.badge.bad{{background:#fbe9e9;color:#b42318}}
+.badge.run{{background:#e8f0fd;color:#0a58ca}}
+.dot{{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}}
+.meta{{font-size:12px;color:#7a828e;margin-top:8px}}
+.hint{{font-size:12.5px;color:#8b929c}}
+code{{background:#eceef1;padding:2px 6px;border-radius:4px;font-size:12.5px;
+font-family:ui-monospace,Consolas,monospace}}
+.colo-big{{font-size:30px;font-weight:700;color:#1a7f37;font-family:ui-monospace,Consolas,monospace}}
+.grid{{display:grid;grid-template-columns:2fr 1fr;gap:16px}}
+@media(max-width:720px){{.grid{{grid-template-columns:1fr}}.row{{flex-direction:column;align-items:stretch}}}}
+</style></head><body>
+<h1>公网优选（一键）</h1>
+<p class="sub"><a href="/">← 返回优选管理</a> ·
+让任何访客访问穿透域名时都走优选 IP（基于 Cloudflare for SaaS 自定义主机名）</p>
+
+<div class="addbox">
+  <h3>配置</h3>
+  <div id="msg"></div>
+  <div class="row">
+    <div class="field"><label>Cloudflare API Token（只保存在本机）</label>
+      <input id="token" type="password" autocomplete="off" placeholder="{esc(token_ph)}"></div>
+    <div class="field"><label>穿透域名（必须是子域名）</label>
+      <input id="hostname" value="{esc(cfg.get('hostname') or '')}"
+        placeholder="nas.example.com" spellcheck="false"></div>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <div class="field"><label>本地服务地址（可选，不填自动从隧道查找）</label>
+      <input id="local_service" value="{esc(cfg.get('local_service') or '')}"
+        placeholder="http://192.168.10.6:5666" spellcheck="false"></div>
+    <div class="field"><label>优选目标</label>
+      <select id="target_mode" onchange="modeChanged()">
+        <option value="community"{" selected" if mode == "community" else ""}>社区优选域名</option>
+        <option value="local"{" selected" if mode == "local" else ""}>本机测速结果（A 记录，周期刷新）</option>
+      </select></div>
+    <div class="field" id="f_comm"><label>社区优选域名</label>
+      <select id="community_target">{t_opts}</select></div>
+    <div class="field" id="f_top"><label>A 记录数量</label>
+      <select id="local_top">{top_opts}</select></div>
+  </div>
+  <div class="acts">
+    <button id="runbtn" onclick="saveAndRun()"{" disabled" if busy else ""}>保存并一键配置</button>
+    <button class="ghost" onclick="runFrom(null)"{" disabled" if busy else ""}>继续</button>
+    <button class="danger" onclick="restoreAll()"{" disabled" if busy else ""}>一键还原</button>
+  </div>
+  <p class="hint">Token 需要：区域 → DNS → 编辑；区域 → SSL 和证书 → 编辑；
+    账户 → Cloudflare Tunnel → 编辑。所有改动都可「一键还原」，你原有的隧道规则不会被删除。</p>
+  {err_html}{restore_html}{zone_html}
+</div>
+
+{need_html}
+
+<div class="grid">
+  <div><ol class="steps">{"".join(rows)}</ol></div>
+  <div class="addbox"><h3>验证结果</h3>{check_html}</div>
+</div>
+
+<script>
+function showMsg(t, ok) {{
+  var m = document.getElementById("msg");
+  m.textContent = t; m.className = ok ? "ok" : "bad";
+}}
+function post(path, body) {{
+  return fetch(path, {{method: "POST",
+    headers: {{"Content-Type": "application/json"}},
+    body: JSON.stringify(body || {{}})}})
+    .then(function (r) {{ return r.json().then(function (j) {{
+      if (r.status >= 400) throw new Error(j.error || ("HTTP " + r.status));
+      return j; }}); }});
+}}
+function val(id) {{ return document.getElementById(id).value.trim(); }}
+function modeChanged() {{
+  var local = val("target_mode") === "local";
+  document.getElementById("f_comm").style.display = local ? "none" : "";
+  document.getElementById("f_top").style.display = local ? "" : "none";
+}}
+modeChanged();
+function saveConfig() {{
+  return post("/api/saas/config", {{
+    token: val("token"), hostname: val("hostname"),
+    local_service: val("local_service"), target_mode: val("target_mode"),
+    community_target: val("community_target"),
+    local_top: parseInt(val("local_top"), 10)
+  }});
+}}
+function saveAndRun() {{
+  if (!val("hostname")) {{ showMsg("请填写穿透域名", false); return; }}
+  saveConfig().then(function () {{ return post("/api/saas/run", {{}}); }})
+    .then(function () {{ location.reload(); }})
+    .catch(function (e) {{ showMsg(e.message, false); }});
+}}
+function runFrom(step) {{
+  post("/api/saas/run", step ? {{from_step: step}} : {{}})
+    .then(function () {{ location.reload(); }})
+    .catch(function (e) {{ showMsg(e.message, false); }});
+}}
+function chooseNeed() {{
+  var s = document.getElementById("needsel"), body = {{}};
+  body[s.getAttribute("data-field")] = s.value;
+  post("/api/saas/config", body)
+    .then(function () {{ return post("/api/saas/run", {{from_step: "verify"}}); }})
+    .then(function () {{ location.reload(); }})
+    .catch(function (e) {{ showMsg(e.message, false); }});
+}}
+function restoreAll() {{
+  if (!confirm("确定还原？将恢复穿透域名原来的 DNS 记录，并删除 cfopt 创建的记录、自定义主机名和隧道规则（你原有的规则保留）。")) return;
+  post("/api/saas/restore", {{}}).then(function () {{ location.reload(); }})
+    .catch(function (e) {{ showMsg(e.message, false); }});
+}}
+(function () {{
+  if (!{"true" if busy else "false"}) return;
+  function tick() {{
+    fetch("/api/saas").then(function (r) {{ return r.json(); }})
+      .then(function (j) {{
+        if (!j.busy && !(j.state && j.state.running)) {{ location.reload(); return; }}
+        setTimeout(tick, 2000);
+      }}).catch(function () {{ setTimeout(tick, 5000); }});
+  }}
+  setTimeout(tick, 2000);
+}})();
+</script>
+</body></html>"""
+        self._send_html(page)
+
     # ------------------------------------------------------------ 状态页
     def _page_status(self):
         domains = [d.snapshot() for d in self.store.list()]
@@ -694,8 +1076,9 @@ overflow-x:auto;font-size:12.5px;line-height:1.6;margin-top:16px}}
         self._send_html(html)
 
 
-def serve(cfg, store, scanner):
+def serve(cfg, store, scanner, saas=None):
     Handler.cfg = cfg
     Handler.store = store
     Handler.scanner = scanner
+    Handler.saas = saas
     return ThreadingHTTPServer(("0.0.0.0", cfg.http_port), Handler)
