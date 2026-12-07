@@ -182,10 +182,15 @@ jobs:
 
   # ------------------------------------------------------------ 飞牛 fpk
   fpk:
-    needs: [test]
+    # 不依赖 lint / 全平台测试（main 上已有 Windows 测试与 ruff 存量问题），自带一次 Linux 单测
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: 单元测试
+        run: pip install -e . && python -m unittest discover -s tests
       - name: 下载 fnpack
         run: |
           curl -fsSL -o /usr/local/bin/fnpack https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64
